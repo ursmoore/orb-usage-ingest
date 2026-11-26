@@ -1,11 +1,19 @@
 import argparse
 import csv
 import os
+import sys
 
+import orb
 from orb import Orb
 
 # The CSV only has a month ("02-2026"), so every event gets the start of that month.
 TIMESTAMP = "2026-02-01T00:00:00Z"
+
+# Orb rejects events older than the account's grace period unless they are ingested
+# through a backfill. The window covers February 2026 (start inclusive, end exclusive).
+BACKFILL_START = "2026-02-01T00:00:00Z"
+BACKFILL_END = "2026-03-01T00:00:00Z"
+
 BATCH_SIZE = 100
 
 
@@ -57,13 +65,34 @@ def build_events(path):
     return events, skipped
 
 
+def as_dict(item):
+    return item if isinstance(item, dict) else item.model_dump()
+
+
+def ingest_batch(client, batch, backfill_id):
+    """Send one batch; return the list of events Orb rejected."""
+    try:
+        resp = client.events.ingest(events=batch, backfill_id=backfill_id)
+        return [as_dict(x) for x in resp.validation_failed]
+    except orb.BadRequestError as err:
+        # The API answers 400 when events fail validation; the details are in the body.
+        body = err.body if isinstance(err.body, dict) else {}
+        failed = body.get("validation_failed")
+        if not failed:
+            raise
+        return [as_dict(x) for x in failed]
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("file", nargs="?", default="usage.tsv")
     parser.add_argument("--dry-run", action="store_true", help="build events, don't send")
+    parser.add_argument("--limit", type=int, help="only send the first N events (for testing)")
     args = parser.parse_args()
 
     events, skipped = build_events(args.file)
+    if args.limit is not None:
+        events = events[:args.limit]
     print(f"{len(events)} events built, {len(skipped)} skipped")
     for txn, reason in skipped:
         print(f"  skipped {txn}: {reason}")
@@ -74,16 +103,31 @@ def main():
         return
 
     client = Orb(api_key=os.environ["ORB_API_KEY"])
-    total_failed = 0
-    for i in range(0, len(events), BATCH_SIZE):
-        batch = events[i:i + BATCH_SIZE]
-        resp = client.events.ingest(events=batch)
-        failed = resp.validation_failed
-        total_failed += len(failed)
-        print(f"batch {i // BATCH_SIZE + 1}: sent {len(batch)}, validation failures {len(failed)}")
-        for item in failed:
-            print("  ", item)
-    print(f"done. total validation failures: {total_failed}")
+
+    backfill = client.events.backfills.create(
+        timeframe_start=BACKFILL_START,
+        timeframe_end=BACKFILL_END,
+    )
+    print(f"created backfill {backfill.id} (status: {backfill.status})")
+
+    failed_total = []
+    try:
+        for i in range(0, len(events), BATCH_SIZE):
+            batch = events[i:i + BATCH_SIZE]
+            failed = ingest_batch(client, batch, backfill.id)
+            failed_total.extend(failed)
+            print(f"batch {i // BATCH_SIZE + 1}: sent {len(batch)}, validation failures {len(failed)}")
+            for item in failed[:5]:
+                print("  ", item.get("idempotency_key"), item.get("validation_errors"))
+    finally:
+        # Backfilled events only become visible once the backfill is closed. Closing in
+        # `finally` also avoids leaving a pending backfill that blocks the next run.
+        closed = client.events.backfills.close(backfill.id)
+        print(f"closed backfill {closed.id} (status: {closed.status})")
+
+    print(f"done. total validation failures: {len(failed_total)}")
+    if failed_total:
+        sys.exit(1)
 
 
 if __name__ == "__main__":
